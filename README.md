@@ -15,7 +15,3 @@ Aplicación web para quitar fondos blancos de imágenes desde el navegador. Los 
 - `npm run build`: comprueba los tipos y genera la versión de producción.
 - `npm run lint`: ejecuta ESLint.
 - `npm test`: ejecuta las pruebas del procesamiento de imágenes.
-
-## CI y despliegue
-
-El workflow ejecuta lint, pruebas y build en pull requests a `main` o `master`; solo publica a Pages al hacer push a esas ramas o manualmente desde **Actions**. En **Settings > Pages**, selecciona **GitHub Actions** como origen.
