@@ -145,6 +145,46 @@
   line-height: 1.4;
 }
 
+.brush-title {
+  margin-top: 20px !important;
+}
+
+.brush-modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.brush-modes button {
+  min-height: 36px;
+  border: 1px solid #d5dfd8;
+  border-radius: 7px;
+  background: white;
+  color: #486052;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.brush-modes button[aria-pressed="true"] {
+  border-color: #1884ff;
+  background: #eaf4ff;
+  color: #176bc2;
+  font-weight: 650;
+}
+
+.brush-modes button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.brush-size-label {
+  display: flex;
+  justify-content: space-between;
+  color: #66776c;
+  font-size: 11px;
+}
+
 .download {
   width: 100%;
   min-height: 40px;
@@ -191,9 +231,27 @@
 }
 
 .preview-stage img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
+  min-width: 0;
+  min-height: 0;
   object-fit: contain;
+}
+
+.mask-overlay {
+  position: absolute;
+  inset: 0;
+  display: none;
+  width: 100%;
+  height: 100%;
+}
+
+.mask-overlay.is-editable {
+  display: block;
+  cursor: crosshair;
+  touch-action: none;
 }
 
 .preview-stage > p {
@@ -201,12 +259,9 @@
   font-size: 13px;
 }
 
-.processing-image {
-  opacity: 0.5;
-}
-
 .processing {
   position: absolute;
+  z-index: 2;
   right: 10px;
   bottom: 10px;
   padding: 7px 10px;
@@ -214,10 +269,6 @@
   background: white;
   color: #53665a;
   font-size: 11px;
-}
-
-.preview-note {
-  margin: 12px 0 0;
 }
 
 .footer {

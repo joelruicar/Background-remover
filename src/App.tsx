@@ -1,109 +1,115 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import './App.css'
+import { removeWhiteBackground } from './removeBackground'
 
-function findCheckerboardShades(
-  image: ImageData,
-  width: number,
-  height: number,
-  intensity: number,
-): [number, number] | null {
-  const stride = Math.max(1, Math.ceil(Math.max(width, height) / 6000))
-  const bins = new Map<number, number>()
-  let edgeSamples = 0
+type BrushMode = 'remove' | 'restore'
 
-  const sample = (x: number, y: number) => {
-    edgeSamples++
-    const i = (y * width + x) * 4
-    const r = image.data[i]
-    const g = image.data[i + 1]
-    const b = image.data[i + 2]
-    const gray = (r + g + b) / 3
-    if (gray < 140 || Math.max(r, g, b) - Math.min(r, g, b) > 22) return
-    const bin = Math.round(gray / 8)
-    bins.set(bin, (bins.get(bin) ?? 0) + 1)
+type BrushPoint = {
+  stageX: number
+  stageY: number
+  imageX: number
+  imageY: number
+  scale: number
+}
+
+type SourceImage = {
+  width: number
+  height: number
+  alpha: Uint8Array
+}
+
+function getContainedImageLayout(
+  stageWidth: number,
+  stageHeight: number,
+  imageWidth: number,
+  imageHeight: number,
+) {
+  const scale = Math.min(stageWidth / imageWidth, stageHeight / imageHeight)
+  const width = imageWidth * scale
+  const height = imageHeight * scale
+  return {
+    left: (stageWidth - width) / 2,
+    top: (stageHeight - height) / 2,
+    width,
+    height,
+    scale,
   }
-
-  for (let x = 0; x < width; x += stride) {
-    sample(x, 0)
-    if (height > 1) sample(x, height - 1)
-  }
-  for (let y = stride; y < height - 1; y += stride) {
-    sample(0, y)
-    if (width > 1) sample(width - 1, y)
-  }
-
-  const candidates = [...bins]
-    .filter(([, count]) => count >= edgeSamples * 0.08)
-    .map(([bin]) => bin * 8)
-    .sort((a, b) => b - a)
-  let shades: [number, number] | null = null
-
-  for (const light of candidates) {
-    const dark = candidates.find((shade) => light - shade >= 14 && light - shade <= 100)
-    if (dark !== undefined) {
-      shades = [light, dark]
-      break
-    }
-  }
-  if (!shades) return null
-
-  const alternates = (horizontal: boolean, edge: number) => {
-    let matched = 0
-    let changes = 0
-    let previous = -1
-    const length = horizontal ? width : height
-
-    for (let point = 0; point < length; point += stride) {
-      const x = horizontal ? point : edge
-      const y = horizontal ? edge : point
-      const i = (y * width + x) * 4
-      const r = image.data[i]
-      const g = image.data[i + 1]
-      const b = image.data[i + 2]
-      const gray = (r + g + b) / 3
-      const shade = Math.abs(gray - shades![0]) < Math.abs(gray - shades![1]) ? 0 : 1
-      if (
-        Math.max(r, g, b) - Math.min(r, g, b) > 26 ||
-        Math.abs(gray - shades[shade]) > 4 + intensity * 0.12
-      ) {
-        previous = -1
-        continue
-      }
-      matched++
-      if (previous !== -1 && shade !== previous) changes++
-      previous = shade
-    }
-
-    return matched / Math.ceil(length / stride) >= 0.65 && changes >= 3
-  }
-
-  const edges = [
-    alternates(true, 0),
-    alternates(true, height - 1),
-    alternates(false, 0),
-    alternates(false, width - 1),
-  ]
-  return edges.filter(Boolean).length >= 2 ? shades : null
 }
 
 function App() {
   const [file, setFile] = useState<File | null>(null)
   const [sourceUrl, setSourceUrl] = useState('')
-  const [resultUrl, setResultUrl] = useState('')
   const [intensity, setIntensity] = useState(50)
+  const [brushMode, setBrushMode] = useState<BrushMode>('remove')
+  const [brushSize, setBrushSize] = useState(24)
   const [isDragging, setIsDragging] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
+  const [maskReady, setMaskReady] = useState(false)
   const [error, setError] = useState('')
-  const sourceUrlRef = useRef('')
+  const sourceImageRef = useRef<SourceImage | null>(null)
+  const resultPixelsRef = useRef<ImageData | null>(null)
+  const stageRef = useRef<HTMLDivElement | null>(null)
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const paintingRef = useRef<{ pointerId: number; point: BrushPoint } | null>(null)
 
-  useEffect(() => () => {
-    if (sourceUrlRef.current) URL.revokeObjectURL(sourceUrlRef.current)
+  useEffect(() => {
+    if (!sourceUrl) return
+    return () => URL.revokeObjectURL(sourceUrl)
+  }, [sourceUrl])
+
+  const drawMaskOverlay = useCallback(() => {
+    const source = sourceImageRef.current
+    const result = resultPixelsRef.current
+    const stage = stageRef.current
+    const canvas = overlayCanvasRef.current
+    if (!source || !result || !stage || !canvas) return
+
+    const stageWidth = stage.clientWidth
+    const stageHeight = stage.clientHeight
+    if (!stageWidth || !stageHeight) return
+
+    const ratio = window.devicePixelRatio || 1
+    canvas.width = Math.round(stageWidth * ratio)
+    canvas.height = Math.round(stageHeight * ratio)
+    const context = canvas.getContext('2d')
+    if (!context) return
+
+    const imageLayout = getContainedImageLayout(stageWidth, stageHeight, source.width, source.height)
+    const overlay = context.createImageData(canvas.width, canvas.height)
+
+    for (let y = 0; y < canvas.height; y++) {
+      const imageY = Math.floor((y / ratio - imageLayout.top) / imageLayout.scale)
+      if (imageY < 0 || imageY >= source.height) continue
+      for (let x = 0; x < canvas.width; x++) {
+        const imageX = Math.floor((x / ratio - imageLayout.left) / imageLayout.scale)
+        if (imageX < 0 || imageX >= source.width) continue
+        const pixel = imageY * source.width + imageX
+        const sourceAlpha = source.alpha[pixel]
+        if (!sourceAlpha) continue
+        const removed = sourceAlpha - result.data[pixel * 4 + 3]
+        if (removed <= 0) continue
+        const index = (y * canvas.width + x) * 4
+        overlay.data[index] = 28
+        overlay.data[index + 1] = 132
+        overlay.data[index + 2] = 255
+        overlay.data[index + 3] = Math.round((removed / sourceAlpha) * 145)
+      }
+    }
+
+    context.putImageData(overlay, 0, 0)
   }, [])
+
+  useEffect(() => {
+    if (!maskReady || !stageRef.current) return
+    const observer = new ResizeObserver(drawMaskOverlay)
+    observer.observe(stageRef.current)
+    drawMaskOverlay()
+    return () => observer.disconnect()
+  }, [drawMaskOverlay, maskReady])
 
   useEffect(() => {
     if (!sourceUrl) return
     let cancelled = false
-    let outputUrl = ''
     const image = new Image()
 
     image.onload = () => {
@@ -115,40 +121,25 @@ function App() {
         if (!context) throw new Error('No se pudo procesar la imagen.')
 
         context.drawImage(image, 0, 0)
-        const pixels = context.getImageData(0, 0, canvas.width, canvas.height)
-        const tolerance = 8 + intensity * 0.82
-        const checker = findCheckerboardShades(pixels, canvas.width, canvas.height, intensity)
-        const checkerTolerance = 4 + intensity * 0.12
-
-        for (let i = 0; i < pixels.data.length; i += 4) {
-          const r = pixels.data[i]
-          const g = pixels.data[i + 1]
-          const b = pixels.data[i + 2]
-          const gray = (r + g + b) / 3
-          const chroma = Math.max(r, g, b) - Math.min(r, g, b)
-          const distance = Math.max(255 - r, 255 - g, 255 - b)
-          const fade = tolerance * 0.48
-          let alpha = Math.min(1, Math.max(0, (distance - fade) / (tolerance - fade)))
-
-          if (checker && chroma <= 26) {
-            const shadeDistance = Math.min(Math.abs(gray - checker[0]), Math.abs(gray - checker[1]))
-            alpha = Math.min(alpha, Math.min(1, Math.max(0, (shadeDistance - checkerTolerance * 0.6) / (checkerTolerance * 0.4))))
-          }
-          pixels.data[i + 3] = Math.round(pixels.data[i + 3] * alpha)
+        const sourcePixels = context.getImageData(0, 0, canvas.width, canvas.height)
+        const resultPixels = new ImageData(
+          sourcePixels.data.slice(),
+          canvas.width,
+          canvas.height,
+        )
+        removeWhiteBackground(resultPixels.data, canvas.width, canvas.height, intensity)
+        const sourceAlpha = new Uint8Array(canvas.width * canvas.height)
+        for (let pixel = 0; pixel < sourceAlpha.length; pixel++) {
+          sourceAlpha[pixel] = sourcePixels.data[pixel * 4 + 3]
         }
 
-        context.putImageData(pixels, 0, 0)
-        canvas.toBlob((blob) => {
-          if (cancelled) return
-          if (!blob) {
-            setError('No se pudo guardar la imagen procesada.')
-            setIsProcessing(false)
-            return
-          }
-          outputUrl = URL.createObjectURL(blob)
-          setResultUrl(outputUrl)
-          setIsProcessing(false)
-        }, 'image/png')
+        if (cancelled) return
+        sourceImageRef.current = { width: canvas.width, height: canvas.height, alpha: sourceAlpha }
+        resultPixelsRef.current = resultPixels
+        drawMaskOverlay()
+        setMaskReady(true)
+        setIsProcessing(false)
+        setError('')
       } catch {
         if (!cancelled) {
           setError('No se pudo procesar esta imagen.')
@@ -166,9 +157,8 @@ function App() {
 
     return () => {
       cancelled = true
-      if (outputUrl) URL.revokeObjectURL(outputUrl)
     }
-  }, [sourceUrl, intensity])
+  }, [drawMaskOverlay, intensity, sourceUrl])
 
   const selectFile = (file?: File) => {
     if (!file) return
@@ -180,21 +170,151 @@ function App() {
       setError('La imagen supera el límite de 20 MB.')
       return
     }
-    if (sourceUrlRef.current) URL.revokeObjectURL(sourceUrlRef.current)
-    sourceUrlRef.current = URL.createObjectURL(file)
     setFile(file)
-    setSourceUrl(sourceUrlRef.current)
-    setResultUrl('')
-    setError('')
+    setSourceUrl(URL.createObjectURL(file))
+    sourceImageRef.current = null
+    resultPixelsRef.current = null
+    setMaskReady(false)
     setIsProcessing(true)
+    setError('')
   }
 
   const download = () => {
-    if (!resultUrl || !file) return
-    const link = document.createElement('a')
-    link.href = resultUrl
-    link.download = `${file.name.replace(/\.[^.]+$/, '') || 'imagen'}-sin-fondo.png`
-    link.click()
+    const pixels = resultPixelsRef.current
+    if (!pixels || !file) return
+    const canvas = document.createElement('canvas')
+    canvas.width = pixels.width
+    canvas.height = pixels.height
+    const context = canvas.getContext('2d')
+    if (!context) {
+      setError('No se pudo preparar la descarga.')
+      return
+    }
+    context.putImageData(pixels, 0, 0)
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        setError('No se pudo guardar la imagen procesada.')
+        return
+      }
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `${file.name.replace(/\.[^.]+$/, '') || 'imagen'}-sin-fondo.png`
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }, 'image/png')
+  }
+
+  const getBrushPoint = (event: ReactPointerEvent<HTMLCanvasElement>, clamp: boolean) => {
+    const source = sourceImageRef.current
+    const canvas = overlayCanvasRef.current
+    if (!source || !canvas) return null
+
+    const bounds = canvas.getBoundingClientRect()
+    const imageLayout = getContainedImageLayout(bounds.width, bounds.height, source.width, source.height)
+    const stageX = event.clientX - bounds.left
+    const stageY = event.clientY - bounds.top
+    const inside =
+      stageX >= imageLayout.left &&
+      stageX <= imageLayout.left + imageLayout.width &&
+      stageY >= imageLayout.top &&
+      stageY <= imageLayout.top + imageLayout.height
+    if (!inside && !clamp) return null
+
+    const boundedX = Math.max(imageLayout.left, Math.min(imageLayout.left + imageLayout.width, stageX))
+    const boundedY = Math.max(imageLayout.top, Math.min(imageLayout.top + imageLayout.height, stageY))
+    return {
+      stageX: boundedX,
+      stageY: boundedY,
+      imageX: (boundedX - imageLayout.left) / imageLayout.scale,
+      imageY: (boundedY - imageLayout.top) / imageLayout.scale,
+      scale: imageLayout.scale,
+    }
+  }
+
+  const applyBrush = (from: BrushPoint, to: BrushPoint, mode: BrushMode) => {
+    const source = sourceImageRef.current
+    const result = resultPixelsRef.current
+    if (!source || !result) return
+
+    const radius = brushSize / (2 * to.scale)
+    const left = Math.max(0, Math.floor(Math.min(from.imageX, to.imageX) - radius))
+    const right = Math.min(source.width - 1, Math.ceil(Math.max(from.imageX, to.imageX) + radius))
+    const top = Math.max(0, Math.floor(Math.min(from.imageY, to.imageY) - radius))
+    const bottom = Math.min(source.height - 1, Math.ceil(Math.max(from.imageY, to.imageY) + radius))
+    const dx = to.imageX - from.imageX
+    const dy = to.imageY - from.imageY
+    const lengthSquared = dx * dx + dy * dy
+
+    for (let y = top; y <= bottom; y++) {
+      for (let x = left; x <= right; x++) {
+        const along = lengthSquared
+          ? Math.max(0, Math.min(1, ((x - from.imageX) * dx + (y - from.imageY) * dy) / lengthSquared))
+          : 0
+        const distanceX = x - (from.imageX + along * dx)
+        const distanceY = y - (from.imageY + along * dy)
+        if (distanceX * distanceX + distanceY * distanceY > radius * radius) continue
+        const index = (y * source.width + x) * 4 + 3
+        result.data[index] = mode === 'remove' ? 0 : source.alpha[y * source.width + x]
+      }
+    }
+  }
+
+  const drawBrush = (from: BrushPoint, to: BrushPoint, mode: BrushMode, dot = false) => {
+    const canvas = overlayCanvasRef.current
+    const stage = stageRef.current
+    const context = canvas?.getContext('2d')
+    if (!canvas || !stage || !context) return
+
+    const ratio = canvas.width / stage.clientWidth
+    context.save()
+    context.setTransform(ratio, 0, 0, ratio, 0, 0)
+    context.globalCompositeOperation = mode === 'remove' ? 'source-over' : 'destination-out'
+    context.lineWidth = brushSize
+    context.lineCap = 'round'
+    context.lineJoin = 'round'
+    const color = mode === 'remove' ? 'rgba(28, 132, 255, 0.58)' : 'rgba(0, 0, 0, 1)'
+    context.strokeStyle = color
+    context.fillStyle = color
+    if (dot) {
+      context.beginPath()
+      context.arc(to.stageX, to.stageY, brushSize / 2, 0, Math.PI * 2)
+      context.fill()
+    } else {
+      context.beginPath()
+      context.moveTo(from.stageX, from.stageY)
+      context.lineTo(to.stageX, to.stageY)
+      context.stroke()
+    }
+    context.restore()
+  }
+
+  const startPainting = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!maskReady) return
+    const point = getBrushPoint(event, false)
+    if (!point) return
+    event.currentTarget.setPointerCapture(event.pointerId)
+    paintingRef.current = { pointerId: event.pointerId, point }
+    applyBrush(point, point, brushMode)
+    drawBrush(point, point, brushMode, true)
+  }
+
+  const continuePainting = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    const painting = paintingRef.current
+    if (!painting || painting.pointerId !== event.pointerId) return
+    const point = getBrushPoint(event, true)
+    if (!point) return
+    applyBrush(painting.point, point, brushMode)
+    drawBrush(painting.point, point, brushMode)
+    paintingRef.current = { pointerId: event.pointerId, point }
+  }
+
+  const stopPainting = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (paintingRef.current?.pointerId !== event.pointerId) return
+    paintingRef.current = null
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
   }
 
   return (
@@ -251,16 +371,49 @@ function App() {
               max="100"
               value={intensity}
               disabled={!file}
-              style={{ '--progress': `${intensity}%` } as CSSProperties}
               onChange={(event) => {
-                setResultUrl('')
                 setIsProcessing(true)
+                setMaskReady(false)
                 setIntensity(Number(event.target.value))
               }}
               aria-label="Intensidad de eliminación"
             />
-            <p className="hint">Quita cuadros falsos y tonos blancos cercanos.</p>
-            <button className="download" type="button" disabled={!resultUrl} onClick={download}>
+            <p className="hint">Azul = se eliminará. Pinta para quitar o conservar zonas.</p>
+
+            <h2 className="brush-title">Perfilar con pincel</h2>
+            <div className="brush-modes" role="group" aria-label="Modo del pincel">
+              <button
+                type="button"
+                aria-pressed={brushMode === 'remove'}
+                disabled={!maskReady}
+                onClick={() => setBrushMode('remove')}
+              >
+                Quitar
+              </button>
+              <button
+                type="button"
+                aria-pressed={brushMode === 'restore'}
+                disabled={!maskReady}
+                onClick={() => setBrushMode('restore')}
+              >
+                Conservar
+              </button>
+            </div>
+            <label className="brush-size-label" htmlFor="brush-size">
+              Tamaño del pincel <output>{brushSize}px</output>
+            </label>
+            <input
+              className="intensity"
+              id="brush-size"
+              type="range"
+              min="6"
+              max="60"
+              value={brushSize}
+              disabled={!maskReady}
+              onChange={(event) => setBrushSize(Number(event.target.value))}
+              aria-label="Tamaño del pincel"
+            />
+            <button className="download" type="button" disabled={!maskReady || isProcessing} onClick={download}>
               {isProcessing ? 'Procesando…' : 'Descargar PNG'}
             </button>
             {error && <p className="error" role="alert">{error}</p>}
@@ -268,13 +421,25 @@ function App() {
 
           <section className="preview" aria-label="Vista previa">
             <h2>Vista previa</h2>
-            <div className="preview-stage">
-              {resultUrl ? (
-                <img src={resultUrl} alt="Imagen sin fondo" />
-              ) : sourceUrl ? (
-                <img className="processing-image" src={sourceUrl} alt="Imagen original" />
+            <div className="preview-stage" ref={stageRef}>
+              {sourceUrl ? (
+                <img
+                  src={sourceUrl}
+                  alt="Imagen original con máscara de eliminación"
+                />
               ) : (
                 <p>Selecciona o arrastra una imagen</p>
+              )}
+              {sourceUrl && (
+                <canvas
+                  ref={overlayCanvasRef}
+                  className={`mask-overlay${maskReady ? ' is-editable' : ''}`}
+                  aria-label="Máscara azul editable: pinta para quitar o conservar"
+                  onPointerDown={startPainting}
+                  onPointerMove={continuePainting}
+                  onPointerUp={stopPainting}
+                  onPointerCancel={stopPainting}
+                />
               )}
               {isProcessing && file && <span className="processing">Procesando imagen…</span>}
             </div>
