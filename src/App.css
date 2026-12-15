@@ -149,6 +149,28 @@
   margin-top: 20px !important;
 }
 
+.history-controls {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+
+.history-controls button {
+  min-height: 36px;
+  border: 1px solid #d5dfd8;
+  border-radius: 7px;
+  background: white;
+  color: #486052;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.history-controls button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
 .brush-modes {
   display: grid;
   grid-template-columns: 1fr 1fr;

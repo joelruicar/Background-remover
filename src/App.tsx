@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import './App.css'
+import { EditHistory } from './editHistory'
 import { removeWhiteBackground } from './removeBackground'
 
 type BrushMode = 'remove' | 'restore'
@@ -45,7 +46,10 @@ function App() {
   const [isDragging, setIsDragging] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
   const [maskReady, setMaskReady] = useState(false)
+  const [canUndo, setCanUndo] = useState(false)
+  const [canRedo, setCanRedo] = useState(false)
   const [error, setError] = useState('')
+  const [editHistory] = useState(() => new EditHistory())
   const sourceImageRef = useRef<SourceImage | null>(null)
   const resultPixelsRef = useRef<ImageData | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
@@ -136,6 +140,9 @@ function App() {
         if (cancelled) return
         sourceImageRef.current = { width: canvas.width, height: canvas.height, alpha: sourceAlpha }
         resultPixelsRef.current = resultPixels
+        editHistory.clear()
+        setCanUndo(false)
+        setCanRedo(false)
         drawMaskOverlay()
         setMaskReady(true)
         setIsProcessing(false)
@@ -158,7 +165,7 @@ function App() {
     return () => {
       cancelled = true
     }
-  }, [drawMaskOverlay, intensity, sourceUrl])
+  }, [drawMaskOverlay, editHistory, intensity, sourceUrl])
 
   const selectFile = (file?: File) => {
     if (!file) return
@@ -172,6 +179,9 @@ function App() {
     }
     setFile(file)
     setSourceUrl(URL.createObjectURL(file))
+    editHistory.clear()
+    setCanUndo(false)
+    setCanRedo(false)
     sourceImageRef.current = null
     resultPixelsRef.current = null
     setMaskReady(false)
@@ -254,8 +264,9 @@ function App() {
         const distanceX = x - (from.imageX + along * dx)
         const distanceY = y - (from.imageY + along * dy)
         if (distanceX * distanceX + distanceY * distanceY > radius * radius) continue
-        const index = (y * source.width + x) * 4 + 3
-        result.data[index] = mode === 'remove' ? 0 : source.alpha[y * source.width + x]
+        const pixel = y * source.width + x
+        const alpha = mode === 'remove' ? 0 : source.alpha[pixel]
+        editHistory.recordPixel(pixel, alpha, result.data)
       }
     }
   }
@@ -294,6 +305,7 @@ function App() {
     const point = getBrushPoint(event, false)
     if (!point) return
     event.currentTarget.setPointerCapture(event.pointerId)
+    editHistory.beginStroke()
     paintingRef.current = { pointerId: event.pointerId, point }
     applyBrush(point, point, brushMode)
     drawBrush(point, point, brushMode, true)
@@ -312,10 +324,58 @@ function App() {
   const stopPainting = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (paintingRef.current?.pointerId !== event.pointerId) return
     paintingRef.current = null
+    const result = resultPixelsRef.current
+    if (result) editHistory.commitStroke(result.data)
+    setCanUndo(editHistory.canUndo)
+    setCanRedo(editHistory.canRedo)
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId)
     }
   }
+
+  const undo = useCallback(() => {
+    const result = resultPixelsRef.current
+    if (!result || paintingRef.current || !editHistory.undo(result.data)) return
+    drawMaskOverlay()
+    setCanUndo(editHistory.canUndo)
+    setCanRedo(editHistory.canRedo)
+  }, [drawMaskOverlay, editHistory])
+
+  const redo = useCallback(() => {
+    const result = resultPixelsRef.current
+    if (!result || paintingRef.current || !editHistory.redo(result.data)) return
+    drawMaskOverlay()
+    setCanUndo(editHistory.canUndo)
+    setCanRedo(editHistory.canRedo)
+  }, [drawMaskOverlay, editHistory])
+
+  useEffect(() => {
+    if (!maskReady) return
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+      const target = event.target
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable || target.matches('input, textarea, select'))
+      ) {
+        return
+      }
+
+      const key = event.key.toLowerCase()
+      if (key === 'z') {
+        event.preventDefault()
+        if (event.shiftKey) redo()
+        else undo()
+      } else if (key === 'y' || (key === 'v' && !event.shiftKey)) {
+        event.preventDefault()
+        redo()
+      }
+    }
+
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
+  }, [maskReady, redo, undo])
 
   return (
     <div className="app-shell">
@@ -381,6 +441,14 @@ function App() {
             <p className="hint">Azul = se eliminará. Pinta para quitar o conservar zonas.</p>
 
             <h2 className="brush-title">Perfilar con pincel</h2>
+            <div className="history-controls" role="group" aria-label="Historial de cambios">
+              <button type="button" disabled={!canUndo || !maskReady} onClick={undo} aria-label="Deshacer (Ctrl+Z)">
+                Deshacer
+              </button>
+              <button type="button" disabled={!canRedo || !maskReady} onClick={redo} aria-label="Rehacer (Ctrl+Y, Ctrl+Shift+Z o Ctrl+V)">
+                Rehacer
+              </button>
+            </div>
             <div className="brush-modes" role="group" aria-label="Modo del pincel">
               <button
                 type="button"
